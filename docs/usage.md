@@ -136,7 +136,7 @@ ack.WithPermissionObserver(func(ctx context.Context, e ack.PermissionEvent) {
 | 路由 | 说明 |
 | --- | --- |
 | `POST {p}/confirmation` | 提交决定。请求 `{threadId, confirmationId, approved, remember?}`（remember ∈ `""`/`"session"`/`"global"`）；返回 `{path: "live"\|"recovery"}`。错误映射：`ErrNotFound` → 404（不存在/已决定/并发后到者），`ErrRunActive` → 409（续跑时会话仍有运行） |
-| `GET {p}/confirmations?threadId=` | 待确认查询，合并存活等待者与持久化记录；孤儿项 `live=false` |
+| `GET {p}/confirmations?threadId=` | 待确认查询，合并存活等待者与持久化记录；孤儿项 `live=false`；项携带发起运行的 `originTraceId` / `originSpanId`，缺失时省略 |
 
 身份从请求 ctx 解析（鉴权中间件写入）；未配置 `WithUserFunc` 时用 `WithUser` 静态值。
 
@@ -147,6 +147,7 @@ ack.WithPermissionObserver(func(ctx context.Context, e ack.PermissionEvent) {
 3. **重连补偿**：重连后先调 `GET /ack/confirmations?threadId=` 补偿孤儿状态（`live=false` 的项同样可决定）。
 4. **读取续跑结果**：recovery 路径的事件经 `/agui/history` follow 流读取。
 5. **终态渲染**：`status=approved/denied` 时更新卡片为终态。
+6. **链路归属**：`originTraceId` / `originSpanId`（可选）是发起该工具调用的运行的链路上下文，不是决定请求的链路；宿主审计要把确认行归属到发起运行的 trace 时，须在提交决定前经 `GET /ack/confirmations` 预读取回（recovery 路径决定后指针即清除）。
 
 事件与存储契约细节见 [module_design.md](./module_design.md)。
 

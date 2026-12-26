@@ -77,7 +77,7 @@ flowchart TB
 | ② | 会话存储由业务选择后端并持有生命周期，网关只使用 | [ack.go](../ack.go#L42-L45) |
 | ③ | 业务构造 AG-UI runner（包装 core runner），其返回值满足 `ResumeRunner` | [ack.go](../ack.go#L22-L24) |
 | ④ | 网关注入续跑 runner，恢复路径触发时使用，未 Bind 返回 `ErrNotBound` | [ack.go](../ack.go#L223) `Bind` |
-| ⑤ | 网关的 `RunOptionResolver` 使每次运行挂上 `PolicyFor` 许可策略 | [policy.go](../policy.go#L48-L55) |
+| ⑤ | 网关的 `RunOptionResolver` 使每次运行挂上 `PolicyFor` 许可策略 | [policy.go](../policy.go#L49-L56) |
 | ⑥ | ackhttp 把决定/查询路由挂到宿主 mux | [ackhttp/http.go](../ackhttp/http.go#L22) `Mount` |
 
 组件分工：
@@ -145,6 +145,7 @@ sequenceDiagram
 
     M->>P: 工具调用（evaluate 判为 confirm）
     P->>GW: awaitConfirmation
+    Note over GW: Payload 记入发起运行的 trace/span id
     GW->>GW: 登记 waiter（重复 ID 防御性放行）
     GW->>ST: 先持久化待确认指针
     Note over GW: 持久化失败 → 直接拒绝结算（persist-failed）
@@ -162,9 +163,9 @@ sequenceDiagram
     end
 ```
 
-`awaitConfirmation`（[policy.go](../policy.go#L59-L117)）：
+`awaitConfirmation`（[policy.go](../policy.go#L60-L130)）：
 
-1. 构造 `Payload` 与带缓冲 `waiter`（`decided chan bool`）；从 ctx 提取存活运行（`eventEmitter`）。
+1. 构造 `Payload` 与带缓冲 `waiter`（`decided chan bool`）；登记时取评估 ctx 的 SpanContext 写入 `Payload` 的 `originTraceId` / `originSpanId`，缺哪个留空哪个——span 在 telemetry 开启时是本次工具调用的 `execute_tool {toolName}` span，未配置 provider 时是框架 noop tracer 透传的宿主本跳 SpanContext；从 ctx 提取存活运行（`eventEmitter`）。
 2. 以 `waiterKey(sessionID, confirmationID)` 登记；**同会话重复确认 ID 防御性放行**（依据 `duplicate`）。
 3. **先持久化后阻塞**：待确认指针写入 `Session.State`（键 `__pending_tool_confirmation__`）成功后才等待；持久化失败直接按拒绝结算（依据 `persist-failed`）——保证重启后孤儿状态可恢复。
 4. 向前端推送 `tool_confirmation` 自定义事件（实时 SSE + track 持久化）。
@@ -245,7 +246,7 @@ flowchart LR
 - **结算权互斥**：`beginSettle`/`endSettle`（[confirm.go](../confirm.go#L164-L184)）保证同一确认不会被并发双重结算；并发决定先到者生效。
 - **身份校验摘除**：操作性结算（取消/超时/持久化失败）仅当登记者正是本调用的等待者才摘除，防止误摘同 ID 后到的新等待者；被人工决定抢先结算时按该决定返回。
 - **单写者持久化**：`savePending` 在网关锁内做"读取→修改→写回"，单进程串行一致。
-- **契约只增不改**：事件名 `tool_confirmation`、State 键、Payload 字段是 wire 与存储的兼容性契约，升级只增不改，否则遗留指针失联。
+- **契约只增不改**：事件名 `tool_confirmation`、State 键、Payload 字段是 wire 与存储的兼容性契约，升级只增不改，否则遗留指针失联。链路字段 `originTraceId` / `originSpanId` 为可选新增键，存量指针解码为空。
 
 ## 五、接入方式
 

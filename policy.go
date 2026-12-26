@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/server/agui/adapter"
 	aguirunner "trpc.group/trpc-go/trpc-agent-go/server/agui/runner"
@@ -65,6 +66,18 @@ func (g *Gateway) awaitConfirmation(ctx context.Context, call ToolCall) (tool.Pe
 		SessionID:      call.SessionID,
 		Status:         StatusPending,
 		CreatedAt:      time.Now().UnixMilli(),
+	}
+	// 记录发起运行的链路上下文：telemetry 开启时这是本次工具调用的
+	// execute_tool {toolName} span（框架在权限检查前已启动），关闭或未配置
+	// provider 时是框架 noop tracer 透传的父 SpanContext（宿主链路中间件
+	// 注入的本跳）。缺哪个留空哪个，不伪造；只取 TraceID/SpanID，
+	// 不带 flags/tracestate。
+	sc := trace.SpanContextFromContext(ctx)
+	if sc.HasTraceID() {
+		p.OriginTraceID = sc.TraceID().String()
+	}
+	if sc.HasSpanID() {
+		p.OriginSpanID = sc.SpanID().String()
 	}
 	w := &waiter{payload: p, decided: make(chan bool, 1)}
 	if run, ok := aguirunner.RunFromContext(ctx); ok {

@@ -26,6 +26,11 @@ const (
 
 // Payload 是一次工具确认的完整描述：随 AG-UI CustomEvent 下发前端，
 // 同时以待确认指针的形式持久化在 Session.State 中。
+//
+// OriginTraceID / OriginSpanID 记录发起该工具调用的运行的链路上下文：
+// 登记时取自评估 ctx 的 SpanContext，结算不改写。它们不是决定请求的
+// 链路——终态事件在决定请求内发出，那次请求的 span 不属于本负载。
+// 链路事实缺失时如实留空（JSON 省略该键），不伪造。
 type Payload struct {
 	ConfirmationID string          `json:"confirmationId"`      // 确认 ID（即工具调用 ID）
 	ToolCallID     string          `json:"toolCallId"`          // 关联的工具调用 ID
@@ -35,6 +40,11 @@ type Payload struct {
 	Status         string          `json:"status"`              // pending | approved | denied
 	DecidedBy      string          `json:"decidedBy,omitempty"` // 做出决定的用户
 	CreatedAt      int64           `json:"createdAt"`           // 创建时间（毫秒时间戳）
+
+	// OriginTraceID 是发起该工具调用的运行的 trace id（OTel 32 位十六进制）。
+	OriginTraceID string `json:"originTraceId,omitempty"`
+	// OriginSpanID 是发起运行中该次工具调用的 span id（OTel 16 位十六进制）。
+	OriginSpanID string `json:"originSpanId,omitempty"`
 }
 
 // CustomEvent 把 Payload 包装为 AG-UI 自定义事件。

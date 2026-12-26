@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
 	aguirunner "trpc.group/trpc-go/trpc-agent-go/server/agui/runner"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	"trpc.group/trpc-go/trpc-agent-go/session/inmemory"
@@ -64,7 +65,14 @@ func (e *testEnv) createSession(t *testing.T, sessionID string) {
 // 调用权限策略，它会登记待确认项并阻塞直到被决定或 ctx 结束。
 func (e *testEnv) blockInPolicy(t *testing.T, sessionID, confirmationID, toolName string) (context.CancelFunc, <-chan struct{}) {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
+	return e.blockInPolicyCtx(t, context.Background(), sessionID, confirmationID, toolName)
+}
+
+// blockInPolicyCtx 同 blockInPolicy，评估 ctx 以 parent 派生（如携带
+// 链路 SpanContext）。
+func (e *testEnv) blockInPolicyCtx(t *testing.T, parent context.Context, sessionID, confirmationID, toolName string) (context.CancelFunc, <-chan struct{}) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(parent)
 	policy := e.gw.PolicyFor(sessionID)
 	blocked := make(chan struct{})
 	go func() {
@@ -274,6 +282,65 @@ func TestListPendingValidation(t *testing.T) {
 	}
 	if item["status"] != ack.StatusPending || item["live"] != false {
 		t.Fatalf("pending item shape: %v", item)
+	}
+}
+
+// waitLiveItem 轮询待确认查询直到出现唯一的存活项，返回该项。
+func waitLiveItem(t *testing.T, e *testEnv, threadID string) map[string]any {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		code, items := getJSON(t, e.ts.URL+"/ack/confirmations?threadId="+threadID)
+		if code == http.StatusOK && len(items) == 1 && items[0]["live"] == true {
+			return items[0]
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timeout waiting for pending item, got %d %v", code, items)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestListPending_FullSpanContext_ExposesOriginIDs 验证待确认查询响应携带
+// 登记 ctx 的链路标识：originTraceId / originSpanId。
+func TestListPending_FullSpanContext_ExposesOriginIDs(t *testing.T) {
+	e := newTestEnv(t)
+	e.createSession(t, "t-origin")
+	sc := trace.SpanContext{}.
+		WithTraceID(trace.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}).
+		WithSpanID(trace.SpanID{1, 2, 3, 4, 5, 6, 7, 8})
+	e.blockInPolicyCtx(t, trace.ContextWithSpanContext(context.Background(), sc),
+		"t-origin", "c1", "delete_note")
+
+	item := waitLiveItem(t, e, "t-origin")
+	for _, key := range []string{"originTraceId", "originSpanId"} {
+		if _, ok := item[key]; !ok {
+			t.Fatalf("pending item missing %q: %v", key, item)
+		}
+	}
+	if item["originTraceId"] != "0102030405060708090a0b0c0d0e0f10" {
+		t.Fatalf("originTraceId = %v, want 0102030405060708090a0b0c0d0e0f10", item["originTraceId"])
+	}
+	if item["originSpanId"] != "0102030405060708" {
+		t.Fatalf("originSpanId = %v, want 0102030405060708", item["originSpanId"])
+	}
+}
+
+// TestListPending_NoSpanContext_OmitsOriginKeys 验证不带链路字段的待确认
+// 指针（如存量孤儿）在响应中省略 originTraceId / originSpanId。
+func TestListPending_NoSpanContext_OmitsOriginKeys(t *testing.T) {
+	e := newTestEnv(t)
+	e.seedOrphan(t, "t-noorigin", "c6", "read_note")
+
+	code, items := getJSON(t, e.ts.URL+"/ack/confirmations?threadId=t-noorigin")
+	if code != http.StatusOK || len(items) != 1 {
+		t.Fatalf("pending list: %d %v", code, items)
+	}
+	item := items[0]
+	for _, key := range []string{"originTraceId", "originSpanId"} {
+		if _, ok := item[key]; ok {
+			t.Fatalf("pending item must omit %q: %v", key, item)
+		}
 	}
 }
 

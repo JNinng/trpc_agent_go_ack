@@ -26,6 +26,7 @@
 - 人工决定可选生成许可（记住授权），经许可源接口写入。
 - 授权终态观察：全部自动放行/拒绝终态经 `PermissionObserver` 外报宿主，人工决定不通知（§7.5）。
 - 确认决定与待确认查询的标准库 HTTP 路由。
+- 确认负载携带发起运行的链路上下文（trace id / span id），供宿主把审计归属到发起运行的 trace（§8.1）。
 
 **范围外**
 
@@ -105,7 +106,7 @@
 
 ### 5.1 人工确认流（直接路径）
 
-评估得出「确认」后，网关完成四步：登记内存等待者 → 持久化待确认指针 → 经原始运行向 SSE 流推送 pending 确认事件（同时落入 track 持久化）→ 阻塞。决定到达后清除指针、推送终态确认事件、唤醒运行：同意则工具在原运行内继续执行，事件仍走原 SSE/follow 流；拒绝则框架向模型返回 denied 结果，工具不执行。
+评估得出「确认」后，网关完成四步：登记内存等待者 → 持久化待确认指针 → 经原始运行向 SSE 流推送 pending 确认事件（同时落入 track 持久化）→ 阻塞。登记时把发起运行的链路上下文（trace id / span id）记入 `Payload`（§8.1），随指针持久化并随 pending / 终态事件下发。决定到达后清除指针、推送终态确认事件、唤醒运行：同意则工具在原运行内继续执行，事件仍走原 SSE/follow 流；拒绝则框架向模型返回 denied 结果，工具不执行。
 
 决定携带 Remember 且为同意时，网关同时向许可源写入对应作用域的许可；写入失败不回退本次许可，仅记录日志。未配置许可源时 Remember 被忽略并记录日志。
 
@@ -308,14 +309,17 @@ type PermissionObserver func(ctx context.Context, event PermissionEvent)
   "arguments": {"note_id": "n1"},
   "sessionId": "t1",
   "status": "pending",
-  "decidedBy": "",
-  "createdAt": 1760000000000
+  "createdAt": 1760000000000,
+  "originTraceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+  "originSpanId": "00f067aa0ba902b7"
 }
 ```
 
 - 配对规则：同一 `confirmationId` 收到多条同名事件，`status` 单调 `pending → approved|denied`，终态事件至多一条。
 - 实时性：pending 与终态事件经 SSE 流实时下发；重连后经 `/history` 回放补齐。
 - 孤儿补偿：服务重启后终态不再有实时流，前端以待确认查询的结果（`live=false`）渲染等待中的孤儿确认，决定后经 `/history` follow 流读取续跑结果。
+- 链路上下文：`originTraceId` / `originSpanId`（可选）是发起该工具调用的运行的 trace id 与 span id，不是决定请求的链路——终态事件虽在决定请求内发出，两键保持登记时的值、不随结算改写。登记时取评估 ctx 的 SpanContext（只取 TraceID / SpanID，不带 flags / tracestate），缺哪个留空哪个、不伪造，缺失时 JSON 省略该键。`originSpanId` 在 telemetry 开启时指向该次工具调用的 `execute_tool {toolName}` span（框架在权限检查前已启动）；telemetry 关闭或未配置 provider 时，框架 noop tracer 原样透传父 SpanContext，即宿主链路中间件注入的本跳；两者皆无则留空。存量待确认指针不含此二键，解码为空、恢复路径照常；旧消费方忽略未知键。宿主把人工确认行、恢复路径代执行行归属到发起运行的 trace 时，须在提交决定前经待确认查询预读取回：recovery 路径决定后指针即清除，事后取不回。
+- `decidedBy` 仅终态事件携带，pending 事件省略该键。
 
 ### 8.2 HTTP 绑定（ackhttp）
 
@@ -335,6 +339,7 @@ func Mount(mux *http.ServeMux, g *ack.Gateway, opts ...Option) // WithPrefix(p s
 
 - 键：`Session.State["__pending_tool_confirmation__"]`（`StateKey`）。
 - 值：JSON 对象 `{"<confirmationID>": Payload}`。
+- 可选键：`originTraceId` / `originSpanId`（语义见 §8.1）；存量指针不含此二键，解码为空。
 - 写入时机：进入等待前（先持久化后阻塞）；清除时机：决定结算、运行终止清理、会话删除。清除失败时残留孤儿指针（记 Error 日志），其后的人工决定按恢复路径既定语义结算（I13）。
 - 读写模式：网关锁内 read-modify-write，单进程下串行一致。
 
@@ -389,6 +394,7 @@ func Mount(mux *http.ServeMux, g *ack.Gateway, opts ...Option) // WithPrefix(p s
 - 授权终态经 `WithPermissionObserver` 外报宿主（同步回调，契约见 §7.5），人工决定归宿主在 Decide 路由中审计。
 - 确认全生命周期经 AG-UI track 持久化，历史回放即审计轨迹；放行与拒绝路径经标准工具事件与 denied 结果形状可见。
 - 库内不引入 metrics 依赖；业务可按需采集 `Decide` 返回的 Path 做路径分布统计。
+- 确认负载携带发起运行的 trace id 与 span id（§8.1），供宿主把人工决定的审计归属到发起运行的链路；span id 可作 OTel span link，或与日志 `span_id` 对位。
 
 ## 12. 测试要求
 
@@ -406,6 +412,7 @@ func Mount(mux *http.ServeMux, g *ack.Gateway, opts ...Option) // WithPrefix(p s
 - 恢复路径：孤儿同意代执行并续跑、孤儿拒绝合成结果、历史缺失降级拒绝、未 Bind 报 `ErrNotBound`。
 - 并发：同一确认并发决定竞争（I11）。
 - 错误：哨兵错误的 `errors.Is` 判定。
+- 确认负载链路上下文：评估 ctx 带完整 SpanContext 时，待确认指针、pending 事件、终态事件与待确认查询的 `originTraceId` / `originSpanId` 均应等于 ctx 取值；只有 TraceID 时 span id 应留空；只有 SpanID 时 trace id 应留空；无 SpanContext 时两者应为空且 JSON 省略键；存量指针 JSON（无该二键）应解码为空，重启后恢复路径照常。
 
 **授权终态观察（单元测试，经 `PolicyFor` 直接驱动）**
 
@@ -416,6 +423,7 @@ func Mount(mux *http.ServeMux, g *ack.Gateway, opts ...Option) // WithPrefix(p s
 **HTTP 集成测试（ackhttp）**
 
 - 决定/查询路由的请求校验（含 `remember` 字段）、状态码、响应形状；409 包装正确。
+- 待确认查询透出 `originTraceId` / `originSpanId`，链路上下文缺失时省略。
 
 **示例工程验收（examples）**
 
@@ -425,7 +433,7 @@ func Mount(mux *http.ServeMux, g *ack.Gateway, opts ...Option) // WithPrefix(p s
 ## 13. 版本与兼容性
 
 - 语义化版本；v1 起 Go API 与 wire 契约进入稳定期。
-- wire 契约（事件名、Payload 字段、StateKey、HTTP 路由形状）只增不改：新增字段必须可被旧消费方忽略，字段语义不得变更。
+- wire 契约（事件名、Payload 字段、StateKey、HTTP 路由形状）只增不改：新增字段必须可被旧消费方忽略，字段语义不得变更。`originTraceId` / `originSpanId` 即按此规则追加的可选键。
 - Go API 以结构体参数（`Decision`、`ToolCall`、`Grant` 等）承载演进空间，增字段不破坏调用方。
 - 依赖的 trpc-agent-go 版本升级须回归 D4 约束与全部测试要求。
 
