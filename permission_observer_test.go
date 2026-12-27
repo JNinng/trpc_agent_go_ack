@@ -555,6 +555,7 @@ func TestSettleOperationalAgainstDecide(t *testing.T) {
 		w := &waiter{
 			payload: Payload{ConfirmationID: "c_w", ToolCallID: "c_w", ToolName: "delete_note",
 				SessionID: observeSession, Status: StatusPending},
+			uid:     g.resolveUser(context.Background(), observeSession),
 			decided: make(chan bool, 1),
 		}
 		g.mu.Lock()

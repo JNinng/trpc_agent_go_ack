@@ -178,6 +178,7 @@ func injectWaiter(t *testing.T, g *Gateway, sessionID, confirmationID, toolName 
 			SessionID:      sessionID,
 			Status:         StatusPending,
 		},
+		uid:     g.resolveUser(context.Background(), sessionID),
 		decided: make(chan bool, 1),
 	}
 }

@@ -56,6 +56,8 @@
 | 孤儿（orphan） | 运行已不存在、仍处于 pending 的确认。 |
 | 待确认指针 | 持久化在 `Session.State` 中的 pending 确认表，是恢复路径的判定依据。 |
 | 等待者（waiter） | 网关内存中阻塞等待决定的确认项。 |
+| 属主 | 发起该工具调用的运行所属用户（运行 ctx 解析的 uid），待确认指针按属主写入其会话。 |
+| 决定者 | 提交决定的请求所属用户，`DecidedBy` 留空时取决定请求的身份。 |
 
 ## 4. 许可模型
 
@@ -97,6 +99,7 @@
 ### 4.3 许可
 
 - 键：`(UserID, ToolName)`，作用域为会话级（绑定单个会话）或全局级（该用户全部会话）。
+- 归属：`UserID` 取会话属主，`CreatedBy` 记决定者；评估步 5 按运行 ctx 解析的同一身份查询；live 路径的决定者可以不是属主（是否放行由宿主授权），许可仍归属属主。
 - 产生：人工同意且决定显式指定 Remember（会话级/全局级）时写入；拒绝不产生许可。
 - 查询：评估步 5 按「会话级 → 全局级」次序，首个命中生效。
 - 存储：许可源接口由业务实现（如用户设置系统）；库附带线程安全的内存实现，供测试与示例。
@@ -106,7 +109,7 @@
 
 ### 5.1 人工确认流（直接路径）
 
-评估得出「确认」后，网关完成四步：登记内存等待者 → 持久化待确认指针 → 经原始运行向 SSE 流推送 pending 确认事件（同时落入 track 持久化）→ 阻塞。登记时把发起运行的链路上下文（trace id / span id）记入 `Payload`（§8.1），随指针持久化并随 pending / 终态事件下发。决定到达后清除指针、推送终态确认事件、唤醒运行：同意则工具在原运行内继续执行，事件仍走原 SSE/follow 流；拒绝则框架向模型返回 denied 结果，工具不执行。
+评估得出「确认」后，网关完成四步：登记内存等待者 → 持久化待确认指针 → 经原始运行向 SSE 流推送 pending 确认事件（同时落入 track 持久化）→ 阻塞。登记时把发起运行的链路上下文（trace id / span id）记入 `Payload`（§8.1），随指针持久化并随 pending / 终态事件下发。决定到达后清除指针、推送终态确认事件、唤醒运行：同意则工具在原运行内继续执行，事件仍走原 SSE/follow 流；拒绝则框架向模型返回 denied 结果，工具不执行。清除指针与写 Remember 许可按等待者携带的属主定位会话，决定者身份只进 `decidedBy` 与许可的 `CreatedBy`。
 
 决定携带 Remember 且为同意时，网关同时向许可源写入对应作用域的许可；写入失败不回退本次许可，仅记录日志。未配置许可源时 Remember 被忽略并记录日志。
 
@@ -114,7 +117,7 @@
 
 ### 5.2 恢复路径（孤儿确认）
 
-决定到达时无存活等待者，网关以存储为准判定：待确认指针存在即为孤儿确认。处理流程：清除指针 → 从会话历史还原原始工具调用（工具名与参数）→ 同意则在服务端代执行工具、拒绝则合成 denied 结果 → 以 RoleTool 消息拉起一次续跑运行，事件落入 track，前端经 `/history` follow 流读取。
+决定到达时无存活等待者，网关以存储为准判定：待确认指针存在即为孤儿确认。处理流程：清除指针 → 从会话历史还原原始工具调用（工具名与参数）→ 同意则在服务端代执行工具、拒绝则合成 denied 结果 → 以 RoleTool 消息拉起一次续跑运行，事件落入 track，前端经 `/history` follow 流读取。恢复路径无等待者可取属主，以决定请求的身份定位会话；决定者不是属主时取不到会话，返回 `ErrNotFound`。
 
 历史中找不回原始调用、或工具在裁决时刻不可注册时，降级为拒绝续跑（安全优先，不执行未知调用）。恢复是**基于会话历史的软恢复**（模型重读历史后继续），非执行现场无损恢复。
 
@@ -157,7 +160,7 @@ func New(svc session.Service, opts ...Option) *Gateway
 | --- | --- | --- |
 | `WithApp(name)` | `"ack"` | 应用名，会话存储键组成部分，须与 AG-UI runner 的 AppName 一致 |
 | `WithUser(id)` | `"user"` | 固定用户 ID，会话存储键与许可查询的组成部分 |
-| `WithUserFunc(fn)` | 无 | 动态身份：`fn(ctx, threadID) string`，从请求上下文取鉴权结果，供多用户场景 |
+| `WithUserFunc(fn)` | 无 | 动态身份：`fn(ctx, threadID) string`，从请求上下文取鉴权结果，供多用户场景；运行与决定是两次请求，可解析出不同用户（属主 / 决定者，见 §8.2） |
 | `WithDefaultTier(t)` | `TierAllow` | 未分级工具的层级 |
 | `WithTiers(m)` | 无 | 按工具名静态分级（`map[string]Tier`） |
 | `WithTierFunc(fn)` | 无 | 动态分级：`fn(ctx, ToolCall) Tier`，可依据入参分类；优先于静态表，静态表优先于默认层级 |
@@ -236,6 +239,9 @@ func (g *Gateway) Bind(r ResumeRunner) error
 
 // Decide 结算一次人工决定，返回实际生效的路径（PathLive / PathRecovery）。
 // ctx 约束持久化与续跑的启动，不等待续跑完成。
+// 同一确认的并发决定先到者生效，后到者返回 ErrNotFound。
+// 身份：live 路径结算到登记时的会话属主，决定请求的身份只记入
+// decidedBy；recovery 路径以决定请求的身份定位会话。
 func (g *Gateway) Decide(ctx context.Context, d Decision) (DecideResult, error)
 
 // Pending 列出会话中等待决定的确认项，合并内存等待者与持久化记录；
@@ -333,14 +339,14 @@ func Mount(mux *http.ServeMux, g *ack.Gateway, opts ...Option) // WithPrefix(p s
 | `POST {p}/confirmation` | `{"threadId","confirmationId","approved","remember?"}` | `200 {"path":"live"\|"recovery"}` | 400 形状缺失或 `remember` 非法；404 `ErrNotFound`；409 `ErrRunActive`；500 |
 | `GET {p}/confirmations?threadId=` | — | `200 [PendingItem]` | 400 缺 threadId；500 |
 
-`remember` 可选，取 `"session"` / `"global"`，语义同 `Decision.Remember`：同意时生成对应作用域许可，拒绝时忽略。身份从请求上下文解析：鉴权中间件将用户写入 ctx，`WithUserFunc` 从 ctx 取值；未配置动态身份时使用静态 `WithUser` 值。
+`remember` 可选，取 `"session"` / `"global"`，语义同 `Decision.Remember`：同意时生成对应作用域许可，拒绝时忽略。身份从请求上下文解析（鉴权中间件写入 ctx，`WithUserFunc` 取值；未配置动态身份用静态 `WithUser` 值）。运行与决定是两次请求，解析出的用户可以不同：live 路径结算到登记时的会话属主，决定者身份只进 `decidedBy` 与许可 `CreatedBy`；recovery 路径无等待者可取属主，以决定请求的身份定位会话，决定者不是属主时即 `ErrNotFound`。谁可决定谁的确认由宿主的鉴权与归属校验保证。
 
 ### 8.3 待确认指针存储契约
 
 - 键：`Session.State["__pending_tool_confirmation__"]`（`StateKey`）。
 - 值：JSON 对象 `{"<confirmationID>": Payload}`。
 - 可选键：`originTraceId` / `originSpanId`（语义见 §8.1）；存量指针不含此二键，解码为空。
-- 写入时机：进入等待前（先持久化后阻塞）；清除时机：决定结算、运行终止清理、会话删除。清除失败时残留孤儿指针（记 Error 日志），其后的人工决定按恢复路径既定语义结算（I13）。
+- 写入时机：进入等待前（先持久化后阻塞）；清除时机：决定结算（live 路径按登记时的属主会话清除）、运行终止清理、会话删除。清除失败时残留孤儿指针（记 Error 日志），其后的人工决定按恢复路径既定语义结算（I13）。
 - 读写模式：网关锁内 read-modify-write，单进程下串行一致。
 
 `StateKey` 与事件名是存储/wire 兼容键：升级只增不改，否则遗留待确认指针失联、前端配对失效。
@@ -375,6 +381,7 @@ func Mount(mux *http.ServeMux, g *ack.Gateway, opts ...Option) // WithPrefix(p s
 | I14 | 网关不拥有会话存储、许可源与 runner 的生命周期，三者由业务构造与关闭。 |
 | I15 | 网关的 AppName/User 须与 AG-UI runner 同名配置一致，否则会话定位失败。 |
 | I16 | 每次工具调用恰好一条授权终态：自动终态产生一条 `PermissionEvent`，人工决定经 Decide 结算，二者互斥。取消与决定并发时先认领结算权者生效：决定生效则零事件、取消生效则决定返回 `ErrNotFound` 且恰一条 canceled 事件。 |
+| I17 | live 决定结算到登记时的会话属主：清除指针与写许可按属主会话进行，决定者身份只进 `decidedBy` 与许可的 `CreatedBy`；recovery 路径无等待者，以决定请求的身份定位会话。 |
 
 ## 10. 依赖与部署约束
 
@@ -411,6 +418,7 @@ func Mount(mux *http.ServeMux, g *ack.Gateway, opts ...Option) // WithPrefix(p s
 - 直接路径：同意唤醒并执行、拒绝不执行、运行取消清理、跨会话相同确认 ID 隔离。
 - 恢复路径：孤儿同意代执行并续跑、孤儿拒绝合成结果、历史缺失降级拒绝、未 Bind 报 `ErrNotBound`。
 - 并发：同一确认并发决定竞争（I11）。
+- 跨身份决定：`WithUserFunc` 下运行 ctx 与决定 ctx 解析出不同 uid；他人 live 同意/拒绝后属主 `Pending()` 为空，工具只执行一次、拒绝不执行，终态事件 `decidedBy` 为决定者；携带 Remember 的许可归属主、`CreatedBy` 为决定者，属主同会话同类调用命中许可，决定者名下无许可；属主以同一确认 ID 再决定返回 `ErrNotFound` 且不续跑、不代执行。
 - 错误：哨兵错误的 `errors.Is` 判定。
 - 确认负载链路上下文：评估 ctx 带完整 SpanContext 时，待确认指针、pending 事件、终态事件与待确认查询的 `originTraceId` / `originSpanId` 均应等于 ctx 取值；只有 TraceID 时 span id 应留空；只有 SpanID 时 trace id 应留空；无 SpanContext 时两者应为空且 JSON 省略键；存量指针 JSON（无该二键）应解码为空，重启后恢复路径照常。
 

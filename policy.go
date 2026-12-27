@@ -79,7 +79,11 @@ func (g *Gateway) awaitConfirmation(ctx context.Context, call ToolCall) (tool.Pe
 	if sc.HasSpanID() {
 		p.OriginSpanID = sc.SpanID().String()
 	}
-	w := &waiter{payload: p, decided: make(chan bool, 1)}
+	// 属主随等待者：登记前按运行 ctx 解析写入，结算按它定位属主会话
+	// （决定请求可能是另一个身份）；登记后再赋值会与并发 Decide 读取
+	// 该字段竞争。resolveUser 是调用宿主函数，不进 g.mu 临界区。
+	uid := g.resolveUser(ctx, call.SessionID)
+	w := &waiter{payload: p, uid: uid, decided: make(chan bool, 1)}
 	if run, ok := aguirunner.RunFromContext(ctx); ok {
 		w.run = run
 	}
@@ -96,8 +100,6 @@ func (g *Gateway) awaitConfirmation(ctx context.Context, call ToolCall) (tool.Pe
 	}
 	g.waiters[k] = w
 	g.mu.Unlock()
-
-	uid := g.resolveUser(ctx, call.SessionID)
 
 	// 先持久化后阻塞：进入等待前必须成功持久化待确认指针，
 	// 持久化失败按拒绝结算，工具不执行。

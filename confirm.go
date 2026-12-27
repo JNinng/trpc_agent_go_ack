@@ -34,6 +34,8 @@ type DecideResult struct {
 // Decide 结算一次人工决定，返回实际生效的路径（PathLive / PathRecovery）。
 // ctx 约束持久化与续跑的启动，不等待续跑完成。
 // 同一确认的并发决定先到者生效，后到者返回 ErrNotFound。
+// 身份：live 路径结算到登记时的会话属主，决定请求的身份只记入
+// decidedBy；recovery 路径以决定请求的身份定位会话。
 func (g *Gateway) Decide(ctx context.Context, d Decision) (DecideResult, error) {
 	uid := g.resolveUser(ctx, d.SessionID)
 	decidedBy := d.DecidedBy
@@ -48,15 +50,16 @@ func (g *Gateway) Decide(ctx context.Context, d Decision) (DecideResult, error) 
 	defer g.endSettle(d.SessionID, d.ConfirmationID)
 
 	if w != nil {
-		return g.settleLive(ctx, uid, decidedBy, d, w)
+		return g.settleLive(ctx, decidedBy, d, w)
 	}
 	return g.settleRecovered(ctx, uid, decidedBy, d)
 }
 
 // settleLive 结算存活的等待者：清除指针 → 推送终态确认事件 → 唤醒运行。
 // 同意则工具在原运行内继续执行，事件仍走原 SSE/follow 流；拒绝则框架
-// 向模型返回 denied 结果，工具不执行。
-func (g *Gateway) settleLive(ctx context.Context, uid, decidedBy string, d Decision, w *waiter) (DecideResult, error) {
+// 向模型返回 denied 结果，工具不执行。清除指针与 Remember 许可按等待者
+// 携带的属主定位会话，决定者身份只进 decidedBy。
+func (g *Gateway) settleLive(ctx context.Context, decidedBy string, d Decision, w *waiter) (DecideResult, error) {
 	p := w.payload
 	p.Status = StatusDenied
 	if d.Approved {
@@ -64,13 +67,13 @@ func (g *Gateway) settleLive(ctx context.Context, uid, decidedBy string, d Decis
 	}
 	p.DecidedBy = decidedBy
 
-	if err := g.savePending(ctx, uid, d.SessionID, func(m map[string]Payload) {
+	if err := g.savePending(ctx, w.uid, d.SessionID, func(m map[string]Payload) {
 		delete(m, d.ConfirmationID)
 	}); err != nil {
 		g.opts.logger.Error("clear pending confirmation failed",
 			"sessionId", d.SessionID, "confirmationId", d.ConfirmationID, "error", err)
 	}
-	g.rememberGrant(ctx, uid, decidedBy, d, p.ToolName)
+	g.rememberGrant(ctx, w.uid, decidedBy, d, p.ToolName)
 	if w.run != nil {
 		if err := w.run.Emit(ctx, p.CustomEvent()); err != nil {
 			g.opts.logger.Warn("emit decision confirmation event failed",
@@ -126,9 +129,10 @@ func (g *Gateway) Pending(ctx context.Context, sessionID string) ([]PendingItem,
 }
 
 // rememberGrant 在人工同意且显式指定 Remember 时向许可源写入对应
-// 作用域的许可。写入失败不回退本次许可，仅记录日志；未配置许可源时
-// Remember 被忽略并记录日志。
-func (g *Gateway) rememberGrant(ctx context.Context, uid, decidedBy string, d Decision, toolName string) {
+// 作用域的许可。owner 是会话属主：许可归属该用户，评估按运行 ctx 的
+// 同一身份查询；decidedBy 是决定者，只写入 CreatedBy。写入失败不回退
+// 本次许可，仅记录日志；未配置许可源时 Remember 被忽略并记录日志。
+func (g *Gateway) rememberGrant(ctx context.Context, owner, decidedBy string, d Decision, toolName string) {
 	if !d.Approved || d.Remember == "" {
 		return
 	}
@@ -142,7 +146,7 @@ func (g *Gateway) rememberGrant(ctx context.Context, uid, decidedBy string, d De
 		return
 	}
 	gr := Grant{
-		UserID:    uid,
+		UserID:    owner,
 		ToolName:  toolName,
 		CreatedBy: decidedBy,
 		CreatedAt: time.Now().UnixMilli(),

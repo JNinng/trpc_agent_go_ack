@@ -33,6 +33,7 @@ type eventEmitter interface {
 // Decide 侧写入决定后唤醒。
 type waiter struct {
 	payload Payload
+	uid     string       // 会话属主：登记时按运行 ctx 解析，结算按它定位属主会话
 	run     eventEmitter // 运行存活时非 nil，用于向原始流推送确认事件
 	decided chan bool    // 缓冲为 1 的决定通道：true=同意，false=拒绝
 }

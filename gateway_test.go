@@ -37,7 +37,10 @@ type testNotepad struct {
 	notes   map[string]string
 	Reads   []string // 真正读取过的笔记 ID
 	Deleted []string // 真正删除过的笔记 ID
-	Dropped bool     // drop_all 是否执行过
+	// DeleteCalls 记每次 delete_note 调用的笔记 ID（含笔记已不存在的
+	// 调用），供"工具只执行一次"类断言计数。
+	DeleteCalls []string
+	Dropped     bool // drop_all 是否执行过
 }
 
 func newTestNotepad() *testNotepad {
@@ -82,6 +85,7 @@ func (n *testNotepad) read(_ context.Context, in noteInput) (map[string]any, err
 func (n *testNotepad) delete(_ context.Context, in noteInput) (map[string]any, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	n.DeleteCalls = append(n.DeleteCalls, in.NoteID)
 	if _, ok := n.notes[in.NoteID]; !ok {
 		return map[string]any{"deleted": false, "note_id": in.NoteID, "reason": "笔记不存在"}, nil
 	}
@@ -110,6 +114,13 @@ type testStack struct {
 // deny 层级。
 func newTestStack(t *testing.T, steps ...acktest.Step) *testStack {
 	t.Helper()
+	return newTestStackAs(t, WithUser(testUser), steps...)
+}
+
+// newTestStackAs 同 newTestStack，网关身份选项由调用方给出（如
+// WithUserFunc，供动态身份用例）。
+func newTestStackAs(t *testing.T, identity Option, steps ...acktest.Step) *testStack {
+	t.Helper()
 	np := newTestNotepad()
 	svc := inmemory.NewSessionService()
 	ag := llmagent.New("test-agent",
@@ -122,7 +133,7 @@ func newTestStack(t *testing.T, steps ...acktest.Step) *testStack {
 		notepad: np,
 		gw: New(svc,
 			WithApp(testAppName),
-			WithUser(testUser),
+			identity,
 			WithTiers(map[string]Tier{
 				"read_note":   TierAllow,
 				"delete_note": TierConfirm,

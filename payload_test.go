@@ -270,11 +270,21 @@ func originRunSteps() []acktest.Step {
 func startOriginRun(t *testing.T, ctx context.Context) (*testStack, *confirmationCollector) {
 	t.Helper()
 	ts := newTestStack(t, originRunSteps()...)
-	agui := aguirunner.New(ts.runner,
+	return ts, startRun(t, ts, ctx)
+}
+
+// startRun 以 ts 的 runner 经真实 aguirunner 起一次运行（静态身份的缺省
+// 会话键；动态身份用例经 aguiOpts 注入用户解析器），返回确认事件收集器。
+// 用例结束时结算仍阻塞的确认（断言失败的兜底）并等待运行收尾、事件流
+// 排空。
+func startRun(t *testing.T, ts *testStack, ctx context.Context, aguiOpts ...aguirunner.Option) *confirmationCollector {
+	t.Helper()
+	opts := append([]aguirunner.Option{
 		aguirunner.WithAppName(testAppName),
 		aguirunner.WithSessionService(ts.svc),
 		aguirunner.WithRunOptionResolver(ts.gw.RunOptionResolver()),
-	)
+	}, aguiOpts...)
+	agui := aguirunner.New(ts.runner, opts...)
 	ch, err := agui.Run(ctx, &adapter.RunAgentInput{
 		ThreadID: testSession, RunID: "run-origin",
 		Messages: []aguitypes.Message{{ID: "msg-1", Role: aguitypes.RoleUser, Content: "删除 n2"}},
@@ -289,7 +299,7 @@ func startOriginRun(t *testing.T, ctx context.Context) (*testStack, *confirmatio
 		})
 		c.wait(t)
 	})
-	return ts, c
+	return c
 }
 
 // settleOriginRun 以同意结算测试栈上阻塞的确认。

@@ -73,10 +73,10 @@ flowchart TB
 
 | 线 | 语义 | 代码位置 |
 | --- | --- | --- |
-| ① | 业务构造网关，传入会话存储与全部配置 | [ack.go](../ack.go#L164) `New` |
-| ② | 会话存储由业务选择后端并持有生命周期，网关只使用 | [ack.go](../ack.go#L42-L45) |
+| ① | 业务构造网关，传入会话存储与全部配置 | [ack.go](../ack.go#L165) `New` |
+| ② | 会话存储由业务选择后端并持有生命周期，网关只使用 | [ack.go](../ack.go#L45-L46) |
 | ③ | 业务构造 AG-UI runner（包装 core runner），其返回值满足 `ResumeRunner` | [ack.go](../ack.go#L22-L24) |
-| ④ | 网关注入续跑 runner，恢复路径触发时使用，未 Bind 返回 `ErrNotBound` | [ack.go](../ack.go#L223) `Bind` |
+| ④ | 网关注入续跑 runner，恢复路径触发时使用，未 Bind 返回 `ErrNotBound` | [ack.go](../ack.go#L224) `Bind` |
 | ⑤ | 网关的 `RunOptionResolver` 使每次运行挂上 `PolicyFor` 许可策略 | [policy.go](../policy.go#L49-L56) |
 | ⑥ | ackhttp 把决定/查询路由挂到宿主 mux | [ackhttp/http.go](../ackhttp/http.go#L22) `Mount` |
 
@@ -145,14 +145,14 @@ sequenceDiagram
 
     M->>P: 工具调用（evaluate 判为 confirm）
     P->>GW: awaitConfirmation
-    Note over GW: Payload 记入发起运行的 trace/span id
+    Note over GW: Payload 记入发起运行的 trace/span id；<br/>解析会话属主记入 waiter
     GW->>GW: 登记 waiter（重复 ID 防御性放行）
     GW->>ST: 先持久化待确认指针
     Note over GW: 持久化失败 → 直接拒绝结算（persist-failed）
     GW->>FE: Emit tool_confirmation（pending）
     GW->>GW: 阻塞等待 decided / ctx 结束
     alt 人工决定（Decide · settleLive）
-        GW->>ST: 清除指针
+        GW->>ST: 清除指针（属主会话）
         GW->>GW: Remember 同意 → 写 Grant
         GW->>FE: Emit tool_confirmation（approved/denied）
         GW->>P: decided 通道唤醒
@@ -163,11 +163,11 @@ sequenceDiagram
     end
 ```
 
-`awaitConfirmation`（[policy.go](../policy.go#L60-L130)）：
+`awaitConfirmation`（[policy.go](../policy.go#L60-L132)）：
 
-1. 构造 `Payload` 与带缓冲 `waiter`（`decided chan bool`）；登记时取评估 ctx 的 SpanContext 写入 `Payload` 的 `originTraceId` / `originSpanId`，缺哪个留空哪个——span 在 telemetry 开启时是本次工具调用的 `execute_tool {toolName}` span，未配置 provider 时是框架 noop tracer 透传的宿主本跳 SpanContext；从 ctx 提取存活运行（`eventEmitter`）。
+1. 构造 `Payload` 与带缓冲 `waiter`（`decided chan bool`）；登记时取评估 ctx 的 SpanContext 写入 `Payload` 的 `originTraceId` / `originSpanId`，缺哪个留空哪个——span 在 telemetry 开启时是本次工具调用的 `execute_tool {toolName}` span，未配置 provider 时是框架 noop tracer 透传的宿主本跳 SpanContext；从 ctx 提取存活运行（`eventEmitter`）；登记前按运行 ctx 解析会话属主并记入 `waiter`——决定请求可能是另一个身份，live 结算按它定位属主会话，登记后再赋值会与并发 `Decide` 读取该字段竞争。
 2. 以 `waiterKey(sessionID, confirmationID)` 登记；**同会话重复确认 ID 防御性放行**（依据 `duplicate`）。
-3. **先持久化后阻塞**：待确认指针写入 `Session.State`（键 `__pending_tool_confirmation__`）成功后才等待；持久化失败直接按拒绝结算（依据 `persist-failed`）——保证重启后孤儿状态可恢复。
+3. **先持久化后阻塞**：待确认指针写入属主会话的 `Session.State`（键 `__pending_tool_confirmation__`）成功后才等待；持久化失败直接按拒绝结算（依据 `persist-failed`）——保证重启后孤儿状态可恢复。
 4. 向前端推送 `tool_confirmation` 自定义事件（实时 SSE + track 持久化）。
 5. 阻塞等待：`decided` 通道唤醒（人工决定）或运行 ctx 结束（取消/超时 → 清理指针，按拒绝结算，依据 `canceled`）。
 
@@ -178,16 +178,16 @@ flowchart TD
     DEC["Decide（人工决定到达）"] --> BS{"beginSettle<br/>原子认领结算权"}
     BS -->|被占| NF["ErrNotFound（404）<br/>后到者不生效"]
     BS -->|成功| Q{"存在存活 waiter？"}
-    Q -->|"是 → live 路径<br/>（决定直接唤醒原运行）"| LIVE["settleLive<br/>清除指针 → Remember → 终态事件 →<br/>decided 通道唤醒原运行"]
+    Q -->|"是 → live 路径<br/>（决定直接唤醒原运行）"| LIVE["settleLive<br/>清除属主会话的指针 → Remember 许可归属属主 →<br/>终态事件 → decided 通道唤醒原运行"]
     Q -->|"否（孤儿）→ recovery 路径<br/>（运行已不存在，软恢复续跑）"| REC["settleRecovered<br/>见恢复路径"]
     LIVE -.- N1["含义：工具在原运行内继续执行，<br/>事件仍走原 SSE/follow 流"]
     REC -.- N2["含义：代执行/合成结果并拉起续跑，<br/>前端经 /history follow 流读取"]
 ```
 
-`Decide`（[confirm.go](../confirm.go#L37-L54)）先原子**认领结算权**（`beginSettle`）：`settling` 表防并发双重结算，后到者返回 `ErrNotFound`（HTTP 404）。按是否存在存活等待者分流：
+`Decide`（[confirm.go](../confirm.go#L39-L56)）先原子**认领结算权**（`beginSettle`）：`settling` 表防并发双重结算，后到者返回 `ErrNotFound`（HTTP 404）。决定请求的身份解析自其自身 ctx，`DecidedBy` 留空时取该身份。按是否存在存活等待者分流：
 
-- **settleLive**（[confirm.go](../confirm.go#L59-L85)）：清除持久化指针 → 写 Remember 许可 → 推送终态确认事件 → 向 `decided` 写入决定唤醒阻塞的运行。同意则工具在原运行内继续执行，事件仍走原 SSE/follow 流；拒绝则框架向模型返回 denied 结果。
-- **settleRecovered**：见下节。
+- **settleLive**（[confirm.go](../confirm.go#L62-L88)）：清除持久化指针 → 写 Remember 许可 → 推送终态确认事件 → 向 `decided` 写入决定唤醒阻塞的运行。同意则工具在原运行内继续执行，事件仍走原 SSE/follow 流；拒绝则框架向模型返回 denied 结果。清除指针与写 Remember 许可都按等待者携带的属主定位会话，决定者身份只进 `decidedBy` 与许可的 `CreatedBy`（I17）。
+- **settleRecovered**：见下节。无等待者可取属主，以决定请求的身份定位会话，决定者不是属主时取不到会话即 `ErrNotFound`。
 
 ### 3. 恢复路径（recovery）
 
@@ -230,7 +230,7 @@ sequenceDiagram
 
 ### 4. Remember 生成许可
 
-人工同意且显式携带 `Remember`（`session`/`global`）时，`rememberGrant` 向 `GrantSource` 写入对应作用域的许可（[confirm.go](../confirm.go#L131-L156)）。写入失败不回退本次放行，仅记日志；未配置许可源时忽略。
+人工同意且显式携带 `Remember`（`session`/`global`）时，`rememberGrant` 向 `GrantSource` 写入对应作用域的许可（[confirm.go](../confirm.go#L135-L160)）。许可的 `UserID` 取会话属主，`CreatedBy` 记决定者：评估按运行 ctx 解析的同一身份查询许可，只有写给属主才能命中。写入失败不回退本次放行，仅记日志；未配置许可源时忽略。
 
 ```mermaid
 flowchart LR
@@ -243,8 +243,9 @@ flowchart LR
 
 ## 四、并发不变量
 
-- **结算权互斥**：`beginSettle`/`endSettle`（[confirm.go](../confirm.go#L164-L184)）保证同一确认不会被并发双重结算；并发决定先到者生效。
+- **结算权互斥**：`beginSettle`/`endSettle`（[confirm.go](../confirm.go#L168-L188)）保证同一确认不会被并发双重结算；并发决定先到者生效。
 - **身份校验摘除**：操作性结算（取消/超时/持久化失败）仅当登记者正是本调用的等待者才摘除，防止误摘同 ID 后到的新等待者；被人工决定抢先结算时按该决定返回。
+- **属主随等待者**：会话属主在登记等待者之前解析并写入，登记后不再变更；live 结算按它定位会话，与并发 `Decide` 读取无竞争（I17）。
 - **单写者持久化**：`savePending` 在网关锁内做"读取→修改→写回"，单进程串行一致。
 - **契约只增不改**：事件名 `tool_confirmation`、State 键、Payload 字段是 wire 与存储的兼容性契约，升级只增不改，否则遗留指针失联。链路字段 `originTraceId` / `originSpanId` 为可选新增键，存量指针解码为空。
 
@@ -261,4 +262,4 @@ ackhttp.Mount(mux, gw)                     // HTTP 决定/查询路由
 
 - **直接用 core runner 的业务**：用 `gw.PolicyFor(sessionID)` 取得 `tool.PermissionPolicyFunc` 挂载。
 - **前端约定**：消费 `tool_confirmation` 事件渲染确认卡片 → 调 `POST /ack/confirmation`（可带 `remember`）→ 重连时用 `GET /ack/confirmations` 补偿孤儿状态（`live=false`）→ recovery 结果经 `/agui/history` follow 流读取。
-- **身份**：`WithUserFunc` 从请求 ctx 取鉴权结果（优先），否则用 `WithUser` 静态值；用户 ID 参与会话存储键与许可查询。
+- **身份**：`WithUserFunc` 从请求 ctx 取鉴权结果（优先），否则用 `WithUser` 静态值；用户 ID 参与会话存储键与许可查询。运行与决定是两次请求，解析出的用户可以不同：live 路径结算到登记时的会话属主，决定者身份只进 `decidedBy` 与许可 `CreatedBy`；recovery 路径按决定请求的身份定位会话。

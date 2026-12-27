@@ -138,7 +138,7 @@ ack.WithPermissionObserver(func(ctx context.Context, e ack.PermissionEvent) {
 | `POST {p}/confirmation` | 提交决定。请求 `{threadId, confirmationId, approved, remember?}`（remember ∈ `""`/`"session"`/`"global"`）；返回 `{path: "live"\|"recovery"}`。错误映射：`ErrNotFound` → 404（不存在/已决定/并发后到者），`ErrRunActive` → 409（续跑时会话仍有运行） |
 | `GET {p}/confirmations?threadId=` | 待确认查询，合并存活等待者与持久化记录；孤儿项 `live=false`；项携带发起运行的 `originTraceId` / `originSpanId`，缺失时省略 |
 
-身份从请求 ctx 解析（鉴权中间件写入）；未配置 `WithUserFunc` 时用 `WithUser` 静态值。
+身份从请求 ctx 解析（鉴权中间件写入）；未配置 `WithUserFunc` 时用 `WithUser` 静态值。运行与决定是两次请求，身份可以不同——live 路径结算到发起运行的用户（属主）的会话，决定者只记入 `decidedBy`；recovery 路径按决定请求的身份定位会话。谁可决定谁的确认须由宿主的鉴权与归属校验保证。详见 [module_design.md](./module_design.md) §8.2。
 
 ## 7. 前端对接约定
 
